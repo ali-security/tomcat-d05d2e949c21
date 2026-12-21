@@ -17,7 +17,11 @@
 package org.apache.catalina.session;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 
 import org.junit.Assert;
 import org.junit.Before;
@@ -137,5 +141,42 @@ public class TestFileStore extends LoggingBaseTest {
         File target = new File(dir, name + FILE_EXT);
         Files.move(saved.toPath(), target.toPath());
         return target;
+    }
+
+
+    /**
+     * CVE-2022-23181: the File used to read, write or delete a session must
+     * be the canonical File that was checked, else replacing a symbolic link
+     * between the check and the use redirects the I/O outside the storage
+     * directory.
+     */
+    @Test
+    public void testSymbolicLinkReplacedAfterCheck() throws Exception {
+        File targetSessionFile = new File(storeDir, "target" + FILE_EXT);
+        Assert.assertTrue(targetSessionFile.createNewFile());
+        File outsideSessionFile = new File(baseDir, "outside" + FILE_EXT);
+        Assert.assertTrue(outsideSessionFile.createNewFile());
+        Path link = new File(storeDir, "link" + FILE_EXT).toPath();
+        Files.createSymbolicLink(link, targetSessionFile.toPath());
+
+        // The link points inside the storage directory so the check passes
+        Method fileMethod = FileStore.class.getDeclaredMethod("file", String.class);
+        fileMethod.setAccessible(true);
+        File checked = (File) fileMethod.invoke(store, "link");
+        Assert.assertNotNull(checked);
+
+        // A local attacker replaces the link after the check
+        Files.delete(link);
+        Files.createSymbolicLink(link, outsideSessionFile.toPath());
+
+        // Use the checked File the same way FileStore.save() does
+        try (FileOutputStream fos = new FileOutputStream(checked.getAbsolutePath())) {
+            fos.write("session".getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        Assert.assertEquals("Session data was written outside the storage directory",
+                0, outsideSessionFile.length());
+        Assert.assertTrue("Session data was not written to the checked location",
+                targetSessionFile.length() > 0);
     }
 }
